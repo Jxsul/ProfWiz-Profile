@@ -38,83 +38,240 @@ if ($env:WT_SESSION -or $env:TERM_PROGRAM -eq 'vscode')
 {
     $spinnerframes = @(0x280B, 0x2819, 0x2839, 0x2838, 0x283C, 0x2834, 0x2826, 0x2827, 0x2807, 0x280F | ForEach-Object { [string][char]$_ })
     $symbolok      = [string][char]0x2713
+    $symbolfail    = [string][char]0x2717
+    $symbolpending = [string][char]0x2022
     $ellipsis      = [string][char]0x2026
 }
 else
 {
     $spinnerframes = @('|', '/', '-', '\')
     $symbolok      = '+'
+    $symbolfail    = 'x'
+    $symbolpending = '-'
     $ellipsis      = '...'
 }
 $symbolwarn = '!'
 
-# Runs $ScriptBlock in a background runspace while an animated spinner is shown.
-# The script block's first parameter is a synchronised hashtable: setting its Text
-# key updates the status shown next to the spinner.
+# The spinner redraws its line in place, which only works in a real console
+$canredraw = $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsOutputRedirected
+
+function Format-Elapsed([TimeSpan]$Elapsed)
+{
+    if ($Elapsed.TotalSeconds -ge 60)
+    {
+        '{0}m {1:00}s' -f [Math]::Floor($Elapsed.TotalMinutes), $Elapsed.Seconds
+    }
+    else
+    {
+        '{0}s' -f [Math]::Floor($Elapsed.TotalSeconds)
+    }
+}
+
+# Writes "  <symbol> <text> <detail>" with a coloured symbol and grey detail
+function Write-Status([string]$Symbol, [string]$Colour, [string]$Text, [string]$Detail)
+{
+    Write-Host "  " -NoNewline
+    Write-Host $Symbol -NoNewline -ForegroundColor $Colour
+    if ($Detail)
+    {
+        Write-Host " $Text " -NoNewline
+        Write-Host $Detail -ForegroundColor DarkGray
+    }
+    else
+    {
+        Write-Host " $Text"
+    }
+}
+
+# Draws the spinner. It runs on a background thread that shares this console, so it
+# keeps moving while this session is busy (installing, loading modules, signing in...).
+# Everything it shows comes from the synchronised hashtable $sync, which can be
+# changed while it runs:
+#   Message     main text
+#   Detail      grey status text
+#   ThenDetail  replaces Detail once ThenAfter seconds have passed
+#   Hint        added to the status once HintAfter seconds have passed
+#   Progress    latest progress message from background work; overrides the above
+#   Stop        set to $true to stop drawing
+$spinnerdraw = {
+    param($sync)
+
+    $width = 80
+    try { $width = $Host.UI.RawUI.WindowSize.Width } catch { }
+    $frames = $sync.Frames
+    $frame  = 0
+
+    while (-not $sync.Stop)
+    {
+        $elapsed = $sync.Timer.Elapsed
+        if ($elapsed.TotalSeconds -ge 60)
+        {
+            $time = '{0}m {1:00}s' -f [Math]::Floor($elapsed.TotalMinutes), $elapsed.Seconds
+        }
+        else
+        {
+            $time = '{0}s' -f [Math]::Floor($elapsed.TotalSeconds)
+        }
+
+        if ($sync.Progress)
+        {
+            $detail = $sync.Progress
+        }
+        else
+        {
+            $detail = $sync.Detail
+            if ($sync.ThenDetail -and $elapsed.TotalSeconds -ge $sync.ThenAfter)
+            {
+                $detail = $sync.ThenDetail
+            }
+            if ($sync.Hint -and $elapsed.TotalSeconds -ge $sync.HintAfter)
+            {
+                $detail = (@($detail, $sync.Hint) | Where-Object { $_ }) -join ' - '
+            }
+        }
+
+        # "  <spinner> <message>  (<elapsed>)  <detail>", cut to fit on one line
+        $room  = $width - 4
+        $part1 = " $($sync.Message)  "
+        if ($part1.Length -gt $room) { $part1 = $part1.Substring(0, $room) }
+        $room -= $part1.Length
+        $part2 = "($time)"
+        if ($detail) { $part2 += "  $detail" }
+        if ($part2.Length -gt $room) { $part2 = $part2.Substring(0, [Math]::Max(0, $room)) }
+
+        Write-Host "`r  " -NoNewline
+        Write-Host $frames[$frame % $frames.Count] -NoNewline -ForegroundColor Cyan
+        Write-Host $part1 -NoNewline
+        Write-Host $part2.PadRight([Math]::Max(0, $room)) -NoNewline -ForegroundColor DarkGray
+
+        $frame++
+        Start-Sleep -Milliseconds 80
+    }
+
+    # clear the spinner line
+    Write-Host ("`r" + (' ' * ($width - 1)) + "`r") -NoNewline
+}
+
+# Starts a spinner and returns it. Always stop it with Stop-Spinner in a finally block,
+# so Ctrl+C can't leave it spinning. Afterwards, $spinner.Sync.Timer.Elapsed is how long
+# it ran.
+function Start-Spinner
+{
+    param(
+        [string]$Message,
+        [string]$Detail = '',
+        [string]$ThenDetail = '',
+        [double]$ThenAfter = 0,
+        [string]$Hint = '',
+        [double]$HintAfter = 20
+    )
+
+    $sync = [hashtable]::Synchronized(@{
+        Message    = $Message
+        Detail     = $Detail
+        ThenDetail = $ThenDetail
+        ThenAfter  = $ThenAfter
+        Hint       = $Hint
+        HintAfter  = $HintAfter
+        Progress   = ''
+        Stop       = $false
+        Frames     = $spinnerframes
+        Timer      = [Diagnostics.Stopwatch]::StartNew()
+    })
+    $spinner = [pscustomobject]@{ Sync = $sync; PowerShell = $null; Handle = $null; CursorVisible = $true }
+
+    if ($canredraw)
+    {
+        try { $spinner.CursorVisible = [Console]::CursorVisible; [Console]::CursorVisible = $false } catch { }
+
+        # a runspace given this host writes to this console from its own thread
+        $runspace = [runspacefactory]::CreateRunspace($Host)
+        $runspace.Open()
+        $spinner.PowerShell = [powershell]::Create()
+        $spinner.PowerShell.Runspace = $runspace
+        [void]$spinner.PowerShell.AddScript($spinnerdraw.ToString()).AddArgument($sync)
+        $spinner.Handle = $spinner.PowerShell.BeginInvoke()
+    }
+    else
+    {
+        # ISE or redirected output: no animation, just say what's happening
+        Write-Host "  $Message"
+    }
+
+    $spinner
+}
+
+function Stop-Spinner($Spinner)
+{
+    $Spinner.Sync.Stop = $true
+    $Spinner.Sync.Timer.Stop()
+
+    if ($Spinner.PowerShell)
+    {
+        # wait for the spinner to clear its line
+        try { [void]$Spinner.PowerShell.EndInvoke($Spinner.Handle) } catch { }
+        $Spinner.PowerShell.Runspace.Dispose()
+        $Spinner.PowerShell.Dispose()
+        $Spinner.PowerShell = $null
+        try { [Console]::CursorVisible = $Spinner.CursorVisible } catch { }
+    }
+}
+
+# Runs $ScriptBlock in a background runspace while a spinner is shown, and returns the
+# script block's first output. The script block's first parameter is the spinner's
+# synchronised hashtable: setting its Detail key updates the status text. Progress
+# messages from the background work (e.g. download progress) are shown automatically.
 function Invoke-WithSpinner
 {
     param(
         [string]$Message,
         [scriptblock]$ScriptBlock,
-        [object[]]$ArgumentList
+        [object[]]$ArgumentList,
+        [string]$Hint = '',
+        [double]$HintAfter = 20
     )
 
-    $status = [hashtable]::Synchronized(@{ Text = '' })
+    $spinner = Start-Spinner -Message $Message -Hint $Hint -HintAfter $HintAfter
     $ps = [powershell]::Create()
-    [void]$ps.AddScript($ScriptBlock.ToString()).AddArgument($status)
-    foreach ($argument in $ArgumentList)
-    {
-        [void]$ps.AddArgument($argument)
-    }
-
-    $timer  = [Diagnostics.Stopwatch]::StartNew()
-    $handle = $ps.BeginInvoke()
-
     try
     {
-        if ($Host.Name -eq 'ConsoleHost' -and -not [Console]::IsOutputRedirected)
+        [void]$ps.AddScript($ScriptBlock.ToString()).AddArgument($spinner.Sync)
+        foreach ($argument in $ArgumentList)
         {
-            $width = 80
-            try { $width = $Host.UI.RawUI.WindowSize.Width } catch { }
-            $cursorvisible = $true
-            try { $cursorvisible = [Console]::CursorVisible; [Console]::CursorVisible = $false } catch { }
+            [void]$ps.AddArgument($argument)
+        }
+        $handle = $ps.BeginInvoke()
 
-            try
+        while (-not $handle.IsCompleted)
+        {
+            # pass the newest progress message from the background work to the spinner
+            $progress = $ps.Streams.Progress
+            if ($progress.Count -gt 0)
             {
-                $frame = 0
-                while (-not $handle.IsCompleted)
+                $record = $progress[$progress.Count - 1]
+                $progress.Clear()
+                if ($record.RecordType -eq 'Completed')
                 {
-                    $spinner = $spinnerframes[$frame % $spinnerframes.Count]
-                    $detail  = "$($status.Text) ($([int]$timer.Elapsed.TotalSeconds)s)"
-                    $padding = [Math]::Max(0, $width - 1 - ("  $spinner $Message  $detail").Length)
-
-                    Write-Host "`r  " -NoNewline
-                    Write-Host $spinner -NoNewline -ForegroundColor Cyan
-                    Write-Host " $Message  " -NoNewline
-                    Write-Host ($detail + (' ' * $padding)) -NoNewline -ForegroundColor DarkGray
-
-                    $frame++
-                    Start-Sleep -Milliseconds 80
+                    $spinner.Sync.Progress = ''
+                }
+                else
+                {
+                    $text = $record.Activity
+                    if ($record.StatusDescription -and $record.StatusDescription -ne $record.Activity)
+                    {
+                        $text += ": $($record.StatusDescription)"
+                    }
+                    $spinner.Sync.Progress = $text
                 }
             }
-            finally
-            {
-                # clear the spinner line and restore the cursor, even on Ctrl+C
-                Write-Host ("`r" + (' ' * ($width - 1)) + "`r") -NoNewline
-                try { [Console]::CursorVisible = $cursorvisible } catch { }
-            }
-        }
-        else
-        {
-            # ISE or redirected output: no animation, just wait
-            Write-Host "  $Message"
-            while (-not $handle.IsCompleted) { Start-Sleep -Milliseconds 100 }
+            Start-Sleep -Milliseconds 100
         }
 
         @($ps.EndInvoke($handle))[0]
     }
     finally
     {
+        Stop-Spinner $spinner
         $ps.Dispose()
     }
 }
@@ -137,7 +294,7 @@ $usepsresourceget = [bool](Get-Command -Name Install-PSResource -ErrorAction Sil
 $dependencycheck = {
     param($status, $modules, $skipupdatecheck, $usepsresourceget)
 
-    $status.Text = 'scanning installed modules'
+    $status.Detail = 'scanning installed modules'
     $available = @(Get-Module -ListAvailable -Name $modules | Select-Object Name, Version)
     $missing   = @($modules | Where-Object { -not ($available | Where-Object Name -eq $_) })
 
@@ -155,7 +312,7 @@ $dependencycheck = {
         {
             # Graph modules are released in lockstep, so one gallery lookup for
             # Microsoft.Graph.Authentication gives the target version for all of them.
-            $status.Text = 'checking the PowerShell Gallery'
+            $status.Detail = 'checking the PowerShell Gallery'
             if ($usepsresourceget)
             {
                 $result.Latest = (Find-PSResource -Name 'Microsoft.Graph.Authentication' -Repository PSGallery -ErrorAction SilentlyContinue).Version
@@ -172,7 +329,7 @@ $dependencycheck = {
 
 Write-Host ""
 $checktimer = [Diagnostics.Stopwatch]::StartNew()
-$checks = Invoke-WithSpinner -Message "Checking script dependencies$ellipsis" -ScriptBlock $dependencycheck -ArgumentList @($graphmodules, $SkipUpdateCheck.IsPresent, $usepsresourceget)
+$checks = Invoke-WithSpinner -Message "Checking script dependencies$ellipsis" -ScriptBlock $dependencycheck -ArgumentList @($graphmodules, $SkipUpdateCheck.IsPresent, $usepsresourceget) -Hint 'still working, this can take a minute' -HintAfter 15
 
 $available     = $checks.Available
 $latestversion = $checks.Latest
@@ -339,20 +496,63 @@ if ($missing -or $outdated)
     }
 }
 
-foreach ($module in $toinstall)
+if ($toinstall)
 {
-    Write-Host "  Installing $module $latestversion ($installscope)$ellipsis"
-    if ($usepsresourceget)
+    # Install in dependency order (Authentication first) so the later modules can reuse it
+    $toinstall = @($graphmodules | Where-Object { $toinstall -contains $_ })
+
+    if ($installscope -eq 'AllUsers')
     {
-        Install-PSResource -Name $module -Version $latestversion -Repository PSGallery -Scope $installscope -TrustRepository -ErrorAction Stop
+        $scopetext = 'all users'
     }
     else
     {
-        Install-Module -Name $module -RequiredVersion $latestversion -Repository PSGallery -Scope $installscope -Force -ErrorAction Stop
+        $scopetext = "your user profile ($env:USERNAME)"
     }
-    Write-Host "  " -NoNewline
-    Write-Host $symbolok -NoNewline -ForegroundColor Green
-    Write-Host " Installed $module"
+
+    Write-Host ""
+    Write-Host "  Installing $($toinstall.Count) Microsoft Graph module(s) for $scopetext."
+    Write-Host "  Downloads can take a few minutes. Please don't close this window." -ForegroundColor DarkGray
+    Write-Host ""
+
+    # Runs in the background while the spinner is shown. Returns an error message, or nothing.
+    $installmodule = {
+        param($status, $module, $version, $scope, $usepsresourceget)
+
+        $status.Detail = 'downloading from the PowerShell Gallery'
+        try
+        {
+            if ($usepsresourceget)
+            {
+                Install-PSResource -Name $module -Version $version -Repository PSGallery -Scope $scope -TrustRepository -ErrorAction Stop
+            }
+            else
+            {
+                Install-Module -Name $module -RequiredVersion $version -Repository PSGallery -Scope $scope -Force -ErrorAction Stop
+            }
+        }
+        catch
+        {
+            $_.Exception.Message
+        }
+    }
+
+    $count = 0
+    foreach ($module in $toinstall)
+    {
+        $count++
+        $installtimer = [Diagnostics.Stopwatch]::StartNew()
+        $installerror = Invoke-WithSpinner -Message "Installing $module $latestversion ($count of $($toinstall.Count))" -ScriptBlock $installmodule -ArgumentList @($module, "$latestversion", $installscope, $usepsresourceget) -Hint 'still working, large modules can take a few minutes'
+        $installtimer.Stop()
+
+        if ($installerror)
+        {
+            Write-Status $symbolfail 'Red' "Failed to install $module $latestversion"
+            Write-Warning $installerror
+            Exit
+        }
+        Write-Status $symbolok 'Green' "Installed $module $latestversion" "($(Format-Elapsed $installtimer.Elapsed))"
+    }
 }
 
 # Load one matching version of all the Graph modules. If several Graph versions are
@@ -371,9 +571,20 @@ if (-not $graphversion)
     Exit
 }
 
+# Importing has to happen in this session, so the spinner runs on its own thread meanwhile
+Write-Host ""
 foreach ($module in $graphmodules)
 {
-    Import-Module -Name $module -RequiredVersion $graphversion -ErrorAction Stop
+    $spinner = Start-Spinner -Message "Loading $module $graphversion$ellipsis" -Hint 'large modules can take a little while to load' -HintAfter 10
+    try
+    {
+        Import-Module -Name $module -RequiredVersion $graphversion -ErrorAction Stop
+    }
+    finally
+    {
+        Stop-Spinner $spinner
+    }
+    Write-Status $symbolok 'Green' "Loaded $module $graphversion" "($(Format-Elapsed $spinner.Sync.Timer.Elapsed))"
 }
 
 #--------------------------------------------------------------------------------
@@ -382,34 +593,79 @@ foreach ($module in $graphmodules)
 #
 
 
-# Clear any existing or cached Graph sign-in so a previous account or tenant is never reused
-try
-{
-    Disconnect-MgGraph -ErrorAction Stop | Out-Null
-}
-catch
-{
-    # nothing was connected
-}
-
-# make new connection
+# Clear any existing or cached Graph sign-in so a previous account or tenant is never
+# reused, then make a new connection.
 # -ContextScope Process keeps the sign-in in memory for this run only: nothing is cached to
 # disk, so every run needs an interactive sign-in and a later run can't silently reuse it.
-connect-mggraph -scopes "User.Read.All,Organization.Read.All" -ContextScope Process -NoWelcome -ErrorAction Stop
+Write-Host ""
+Write-Host "  Sign in with an account from the tenant you're exporting users from."
+Write-Host "  The sign-in window can open behind this one, so check the taskbar if you can't see it." -ForegroundColor DarkGray
+Write-Host ""
+
+$spinner = Start-Spinner -Message "Signing in to Microsoft Graph$ellipsis" -Detail 'clearing any previous sign-in'
+try
+{
+    try
+    {
+        Disconnect-MgGraph -ErrorAction Stop | Out-Null
+    }
+    catch
+    {
+        # nothing was connected
+    }
+
+    $spinner.Sync.Detail     = 'launching the sign-in window'
+    $spinner.Sync.ThenDetail = 'waiting for you to sign in'
+    $spinner.Sync.ThenAfter  = $spinner.Sync.Timer.Elapsed.TotalSeconds + 4
+    $spinner.Sync.Hint       = "can't see it? check behind this window"
+    $spinner.Sync.HintAfter  = $spinner.Sync.Timer.Elapsed.TotalSeconds + 20
+
+    connect-mggraph -scopes "User.Read.All,Organization.Read.All" -ContextScope Process -NoWelcome -ErrorAction Stop
+}
+finally
+{
+    Stop-Spinner $spinner
+}
+Write-Status $symbolok 'Green' 'Signed in to Microsoft Graph' "($(Format-Elapsed $spinner.Sync.Timer.Elapsed))"
+
+$spinner = Start-Spinner -Message "Reading tenant details$ellipsis"
+try
+{
+    $tenant=get-mgorganization
+}
+finally
+{
+    Stop-Spinner $spinner
+}
 
 # Confirm the tenant before exporting. Windows offers the PC's own work account first in the
 # sign-in window, so make sure that wasn't picked by mistake.
-$tenant=get-mgorganization
-Write-Host "Signed in as $((Get-MgContext).Account) to tenant: $($tenant.DisplayName) ($($tenant.Id))" -ForegroundColor Yellow
-$confirm = Read-Host 'Is this the correct tenant? (Y/n)'
+Write-Host ""
+Write-Host "  Signed in as $((Get-MgContext).Account) to tenant: $($tenant.DisplayName) ($($tenant.Id))" -ForegroundColor Yellow
+$confirm = Read-Host '  Is this the correct tenant? (Y/n)'
 if (@('', 'Y', 'Yes') -notcontains $confirm)
 {
     disconnect-mggraph | Out-Null
+    Write-Status $symbolwarn 'Yellow' 'Signed out of Microsoft Graph. No file was created.'
     exit
 }
+Write-Host ""
 
 # Get details
-$users=get-mguser -all
+$spinner = Start-Spinner -Message "Fetching users from $($tenant.DisplayName)$ellipsis" -Hint 'large tenants can take a few minutes' -HintAfter 15
+try
+{
+    $users=get-mguser -all
+}
+finally
+{
+    Stop-Spinner $spinner
+}
+Write-Status $symbolok 'Green' "Fetched $(@($users).Count) users" "($(Format-Elapsed $spinner.Sync.Timer.Elapsed))"
+
+# Status line while the XML file is written; it's redrawn as done afterwards
+$writingtext = "  $symbolpending Writing ForensiTAzureID.xml$ellipsis"
+Write-Host $writingtext -NoNewline:$canredraw -ForegroundColor DarkGray
 
 # Create the XML file
 $xmlsettings = New-Object System.Xml.XmlWriterSettings
@@ -448,6 +704,14 @@ $xmlWriter.WriteEndDocument()
 $xmlWriter.Flush()
 $xmlWriter.Close()
 
-disconnect-mggraph
+if ($canredraw)
+{
+    Write-Host ("`r" + (' ' * $writingtext.Length) + "`r") -NoNewline
+}
+Write-Status $symbolok 'Green' "Wrote $(@($users).Count) users to ForensiTAzureID.xml"
+
+disconnect-mggraph | Out-Null
+Write-Status $symbolok 'Green' 'Signed out of Microsoft Graph'
+Write-Host ""
 
 write-host "Azure user ID file created: $((Get-Location).Path)\ForensiTAzureID.xml" -ForegroundColor Green
