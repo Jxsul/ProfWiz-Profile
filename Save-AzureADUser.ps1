@@ -28,6 +28,99 @@ $graphmodules = @(
 
 #--------------------------------------------------------------------------------
 #
+# console helpers
+#
+# Unicode symbols are only used where the terminal font has them (Windows Terminal,
+# VS Code), with plain ASCII elsewhere. They are built from code points because
+# Windows PowerShell 5.1 reads this file as ANSI.
+#
+if ($env:WT_SESSION -or $env:TERM_PROGRAM -eq 'vscode')
+{
+    $spinnerframes = @(0x280B, 0x2819, 0x2839, 0x2838, 0x283C, 0x2834, 0x2826, 0x2827, 0x2807, 0x280F | ForEach-Object { [string][char]$_ })
+    $symbolok      = [string][char]0x2713
+    $ellipsis      = [string][char]0x2026
+}
+else
+{
+    $spinnerframes = @('|', '/', '-', '\')
+    $symbolok      = '+'
+    $ellipsis      = '...'
+}
+$symbolwarn = '!'
+
+# Runs $ScriptBlock in a background runspace while an animated spinner is shown.
+# The script block's first parameter is a synchronised hashtable: setting its Text
+# key updates the status shown next to the spinner.
+function Invoke-WithSpinner
+{
+    param(
+        [string]$Message,
+        [scriptblock]$ScriptBlock,
+        [object[]]$ArgumentList
+    )
+
+    $status = [hashtable]::Synchronized(@{ Text = '' })
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($ScriptBlock.ToString()).AddArgument($status)
+    foreach ($argument in $ArgumentList)
+    {
+        [void]$ps.AddArgument($argument)
+    }
+
+    $timer  = [Diagnostics.Stopwatch]::StartNew()
+    $handle = $ps.BeginInvoke()
+
+    try
+    {
+        if ($Host.Name -eq 'ConsoleHost' -and -not [Console]::IsOutputRedirected)
+        {
+            $width = 80
+            try { $width = $Host.UI.RawUI.WindowSize.Width } catch { }
+            $cursorvisible = $true
+            try { $cursorvisible = [Console]::CursorVisible; [Console]::CursorVisible = $false } catch { }
+
+            try
+            {
+                $frame = 0
+                while (-not $handle.IsCompleted)
+                {
+                    $spinner = $spinnerframes[$frame % $spinnerframes.Count]
+                    $detail  = "$($status.Text) ($([int]$timer.Elapsed.TotalSeconds)s)"
+                    $padding = [Math]::Max(0, $width - 1 - ("  $spinner $Message  $detail").Length)
+
+                    Write-Host "`r  " -NoNewline
+                    Write-Host $spinner -NoNewline -ForegroundColor Cyan
+                    Write-Host " $Message  " -NoNewline
+                    Write-Host ($detail + (' ' * $padding)) -NoNewline -ForegroundColor DarkGray
+
+                    $frame++
+                    Start-Sleep -Milliseconds 80
+                }
+            }
+            finally
+            {
+                # clear the spinner line and restore the cursor, even on Ctrl+C
+                Write-Host ("`r" + (' ' * ($width - 1)) + "`r") -NoNewline
+                try { [Console]::CursorVisible = $cursorvisible } catch { }
+            }
+        }
+        else
+        {
+            # ISE or redirected output: no animation, just wait
+            Write-Host "  $Message"
+            while (-not $handle.IsCompleted) { Start-Sleep -Milliseconds 100 }
+        }
+
+        @($ps.EndInvoke($handle))[0]
+    }
+    finally
+    {
+        $ps.Dispose()
+    }
+}
+
+#--------------------------------------------------------------------------------
+#
 # check the Microsoft Graph modules are installed and up to date
 #
 #
@@ -37,99 +130,229 @@ $isadmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIde
 # (Find-Module/Install-Module) that ships with Windows PowerShell 5.1.
 $usepsresourceget = [bool](Get-Command -Name Install-PSResource -ErrorAction SilentlyContinue)
 
-$available = Get-Module -ListAvailable -Name $graphmodules
-$missing = @($graphmodules | Where-Object { -not ($available | Where-Object Name -eq $_) })
+# Windows PowerShell 5.1 may default to TLS 1.0, which the PowerShell Gallery rejects
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-# Graph modules are released in lockstep, so one gallery lookup for
-# Microsoft.Graph.Authentication gives the target version for all of them.
-$latestversion = $null
-if (-not $SkipUpdateCheck -or $missing)
-{
-    # Windows PowerShell 5.1 may default to TLS 1.0, which the PowerShell Gallery rejects
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+# Runs in the background while the spinner is shown
+$dependencycheck = {
+    param($status, $modules, $skipupdatecheck, $usepsresourceget)
 
-    if ($usepsresourceget)
-    {
-        $latestversion = (Find-PSResource -Name 'Microsoft.Graph.Authentication' -Repository PSGallery -ErrorAction SilentlyContinue).Version
-    }
-    else
-    {
-        $latestversion = (Find-Module -Name 'Microsoft.Graph.Authentication' -Repository PSGallery -ErrorAction SilentlyContinue).Version
-    }
-}
+    $status.Text = 'scanning installed modules'
+    $available = @(Get-Module -ListAvailable -Name $modules | Select-Object Name, Version)
+    $missing   = @($modules | Where-Object { -not ($available | Where-Object Name -eq $_) })
 
-$outdated = @()
-if ($latestversion)
-{
-    foreach ($module in $graphmodules)
+    $result = [pscustomobject]@{ Available = $available; Latest = $null; NeedsForeground = $false }
+
+    if (-not $skipupdatecheck -or $missing)
     {
-        $installedversion = ($available | Where-Object Name -eq $module | Sort-Object Version -Descending | Select-Object -First 1).Version
-        if ($installedversion -and $installedversion -lt $latestversion)
+        if (-not $usepsresourceget -and -not (Get-PackageProvider -ListAvailable -Name NuGet -ErrorAction SilentlyContinue))
         {
-            $outdated += $module
-        }
-    }
-}
-
-$toinstall = @()
-
-if ($missing)
-{
-    if (-not $latestversion)
-    {
-        Write-Warning "The following Microsoft Graph PowerShell modules are not installed and the PowerShell Gallery could not be reached:`n  $($missing -join "`n  ")"
-        Exit
-    }
-
-    # Install the missing modules, and bring any installed ones up to the same version
-    $toinstall = $missing + $outdated
-    Write-Host "The following Microsoft Graph PowerShell modules need to be installed or updated to version $($latestversion):`n  $($toinstall -join "`n  ")"
-
-    if (-not $isadmin)
-    {
-        Write-Warning "Administrator permissions are needed to install the Microsoft Graph PowerShell modules.`nPlease re-run this script as an Administrator."
-        Exit
-    }
-
-    $install = Read-Host 'Do you want to install them now? (Y/n)'
-    if (@('', 'Y', 'Yes') -notcontains $install)
-    {
-        exit
-    }
-}
-elseif ($outdated)
-{
-    Write-Host "Version $latestversion of the following Microsoft Graph PowerShell modules is available:`n  $($outdated -join "`n  ")"
-
-    if (-not $isadmin)
-    {
-        Write-Warning "Administrator permissions are needed to update the Microsoft Graph PowerShell modules. Continuing with the installed version."
-    }
-    else
-    {
-        $install = Read-Host 'Do you want to update them now? (Y/n)'
-        if (@('', 'Y', 'Yes') -contains $install)
-        {
-            $toinstall = $outdated
+            # PowerShellGet will need to prompt to install the NuGet provider,
+            # which can't be done from the background
+            $result.NeedsForeground = $true
         }
         else
         {
-            Write-Warning "Continuing with the installed version of the Microsoft Graph PowerShell modules."
+            # Graph modules are released in lockstep, so one gallery lookup for
+            # Microsoft.Graph.Authentication gives the target version for all of them.
+            $status.Text = 'checking the PowerShell Gallery'
+            if ($usepsresourceget)
+            {
+                $result.Latest = (Find-PSResource -Name 'Microsoft.Graph.Authentication' -Repository PSGallery -ErrorAction SilentlyContinue).Version
+            }
+            else
+            {
+                $result.Latest = (Find-Module -Name 'Microsoft.Graph.Authentication' -Repository PSGallery -ErrorAction SilentlyContinue).Version
+            }
+        }
+    }
+
+    $result
+}
+
+Write-Host ""
+$checktimer = [Diagnostics.Stopwatch]::StartNew()
+$checks = Invoke-WithSpinner -Message "Checking script dependencies$ellipsis" -ScriptBlock $dependencycheck -ArgumentList @($graphmodules, $SkipUpdateCheck.IsPresent, $usepsresourceget)
+
+$available     = $checks.Available
+$latestversion = $checks.Latest
+
+if ($checks.NeedsForeground)
+{
+    Write-Host "  Checking the PowerShell Gallery$ellipsis (you may be asked to install the NuGet provider)"
+    $latestversion = (Find-Module -Name 'Microsoft.Graph.Authentication' -Repository PSGallery -ErrorAction SilentlyContinue).Version
+}
+$checktimer.Stop()
+
+# Summarise what was found
+$missing  = @()
+$outdated = @()
+$rows = foreach ($module in $graphmodules)
+{
+    $installedversion = ($available | Where-Object Name -eq $module | Sort-Object Version -Descending | Select-Object -First 1).Version
+    if (-not $installedversion)
+    {
+        $missing += $module
+        $version = '-'
+        $state   = 'not installed'
+        $colour  = 'Red'
+    }
+    elseif ($latestversion -and $installedversion -lt $latestversion)
+    {
+        $outdated += $module
+        $version = $installedversion
+        $state   = "update available ($latestversion)"
+        $colour  = 'Yellow'
+    }
+    else
+    {
+        $version = $installedversion
+        if ($latestversion) { $state = 'up to date' } else { $state = 'installed' }
+        $colour  = 'Green'
+    }
+    [pscustomobject]@{ Name = $module; Version = $version; State = $state; Colour = $colour }
+}
+
+if ($missing -or $outdated)
+{
+    $icon = $symbolwarn; $iconcolour = 'Yellow'
+}
+else
+{
+    $icon = $symbolok; $iconcolour = 'Green'
+}
+Write-Host "  " -NoNewline
+Write-Host $icon -NoNewline -ForegroundColor $iconcolour
+Write-Host " Script dependencies checked " -NoNewline
+Write-Host "($([Math]::Round($checktimer.Elapsed.TotalSeconds, 1))s)" -ForegroundColor DarkGray
+foreach ($row in $rows)
+{
+    Write-Host ("      {0,-46}{1,-10}" -f $row.Name, $row.Version) -NoNewline
+    Write-Host $row.State -ForegroundColor $row.Colour
+}
+if (-not $latestversion)
+{
+    if ($SkipUpdateCheck -and -not $missing)
+    {
+        Write-Host "      Update check skipped (-SkipUpdateCheck)" -ForegroundColor DarkGray
+    }
+    else
+    {
+        Write-Host "      The PowerShell Gallery could not be reached" -ForegroundColor DarkGray
+    }
+}
+Write-Host ""
+
+if ($missing -and -not $latestversion)
+{
+    Write-Warning "Missing Microsoft Graph PowerShell modules can't be installed because the PowerShell Gallery could not be reached."
+    Exit
+}
+
+$toinstall    = @()
+$installscope = 'AllUsers'
+
+if ($missing -or $outdated)
+{
+    # Install anything missing and bring any installed modules up to the same version
+    $toinstall = $missing + $outdated
+
+    if ($isadmin)
+    {
+        if ($missing)
+        {
+            $install = Read-Host "Install the modules above (version $latestversion) for all users now? (Y/n)"
+            if (@('', 'Y', 'Yes') -notcontains $install)
+            {
+                exit
+            }
+        }
+        else
+        {
+            $install = Read-Host "Update the modules above to version $latestversion for all users now? (Y/n)"
+            if (@('', 'Y', 'Yes') -notcontains $install)
+            {
+                Write-Warning "Continuing with the installed version of the Microsoft Graph PowerShell modules."
+                $toinstall = @()
+            }
+        }
+    }
+    else
+    {
+        $documents  = [Environment]::GetFolderPath('MyDocuments')
+        $userpath   = Join-Path $documents "$(if ($PSVersionTable.PSEdition -eq 'Core') { 'PowerShell' } else { 'WindowsPowerShell' })\Modules"
+        $validchoices = @('1', '2', 'Q')
+
+        Write-Host "  $symbolwarn This PowerShell window is not running as administrator." -ForegroundColor Yellow
+        Write-Host "    Installing the modules for all users on this PC needs an elevated window." -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "    [1] Install for my user profile only ($env:USERNAME) - no admin needed"
+        Write-Host "        Installs to $userpath" -ForegroundColor DarkGray
+        if ($documents -match 'OneDrive')
+        {
+            Write-Host "        Note: your Documents folder is synced by OneDrive, which can cause problems with these modules." -ForegroundColor DarkYellow
+        }
+        Write-Host "    [2] Install for all users - show me how to run this script as administrator"
+        if (-not $missing)
+        {
+            Write-Host "    [3] Skip the update and continue with the installed version"
+            $validchoices += '3'
+        }
+        Write-Host "    [Q] Quit"
+        Write-Host ""
+
+        do
+        {
+            $choice = (Read-Host "  Choose an option").Trim().ToUpper()
+        }
+        until ($validchoices -contains $choice)
+
+        switch ($choice)
+        {
+            '1'
+            {
+                $installscope = 'CurrentUser'
+            }
+            '2'
+            {
+                Write-Host ""
+                Write-Host "  To install for all users, run this script from an elevated PowerShell window:" -ForegroundColor Cyan
+                Write-Host "    1. Close this window."
+                Write-Host "    2. Open the Start menu, type PowerShell, right-click it and choose 'Run as administrator'."
+                Write-Host "       ('Open PowerShell window here' in File Explorer is never elevated.)" -ForegroundColor DarkGray
+                Write-Host "    3. Run these two commands:"
+                Write-Host "         cd `"$((Get-Location).Path)`"" -ForegroundColor White
+                Write-Host "         powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -ForegroundColor White
+                Write-Host ""
+                exit
+            }
+            '3'
+            {
+                Write-Warning "Continuing with the installed version of the Microsoft Graph PowerShell modules."
+                $toinstall = @()
+            }
+            'Q'
+            {
+                exit
+            }
         }
     }
 }
 
 foreach ($module in $toinstall)
 {
-    Write-Host "Installing $module $latestversion..."
+    Write-Host "  Installing $module $latestversion ($installscope)$ellipsis"
     if ($usepsresourceget)
     {
-        Install-PSResource -Name $module -Version $latestversion -Repository PSGallery -Scope AllUsers -TrustRepository -ErrorAction Stop
+        Install-PSResource -Name $module -Version $latestversion -Repository PSGallery -Scope $installscope -TrustRepository -ErrorAction Stop
     }
     else
     {
-        Install-Module -Name $module -RequiredVersion $latestversion -Repository PSGallery -Scope AllUsers -Force -ErrorAction Stop
+        Install-Module -Name $module -RequiredVersion $latestversion -Repository PSGallery -Scope $installscope -Force -ErrorAction Stop
     }
+    Write-Host "  " -NoNewline
+    Write-Host $symbolok -NoNewline -ForegroundColor Green
+    Write-Host " Installed $module"
 }
 
 # Load one matching version of all the Graph modules. If several Graph versions are
@@ -144,7 +367,7 @@ $graphversion = Get-Module -ListAvailable -Name $graphmodules |
 
 if (-not $graphversion)
 {
-    Write-Warning "No single version of the Microsoft Graph PowerShell modules is installed for all of:`n  $($graphmodules -join "`n  ")`nPlease re-run this script as an Administrator to update them."
+    Write-Warning "No single version of the Microsoft Graph PowerShell modules is installed for all of:`n  $($graphmodules -join "`n  ")`nPlease re-run this script to update them."
     Exit
 }
 
